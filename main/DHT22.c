@@ -221,13 +221,21 @@ uint8_t bitInx = 7;
 		temperature *= -1;
 
 
+	// == reject an all-zero transaction (e.g. line held low the whole time) ==
+	// The checksum below would otherwise trivially "pass" (0+0+0+0 & 0xFF == 0)
+	// even though no real data was ever received.
+
+	if (dhtData[0] == 0 && dhtData[1] == 0 && dhtData[2] == 0 &&
+		dhtData[3] == 0 && dhtData[4] == 0)
+		return DHT_CHECKSUM_ERROR;
+
 	// == verify if checksum is ok ===========================================
 	// Checksum is the sum of Data 8 bits masked out 0xFF
-	
-	if (dhtData[4] == ((dhtData[0] + dhtData[1] + dhtData[2] + dhtData[3]) & 0xFF)) 
+
+	if (dhtData[4] == ((dhtData[0] + dhtData[1] + dhtData[2] + dhtData[3]) & 0xFF))
 		return DHT_OK;
 
-	else 
+	else
 		return DHT_CHECKSUM_ERROR;
 }
 
