@@ -212,22 +212,56 @@ int readDHT()
 		return DHT_TIMEOUT_ERROR;
 	}
 
-	// symbol 0 = 80us low / 80us high ack, symbols 1..40 = data bits
-	// (~50us low, then ~27us high = 0 / ~70us high = 1)
-	if (ev.num_symbols < DHT_NUM_BITS + 1) {
-		ESP_LOGW(TAG, "short frame: %d symbols", (int)ev.num_symbols);
+	// Flatten the symbols into single (level, duration) pulses. rmt_receive()
+	// is armed only after the start pulse was released, so the capture may
+	// begin in the middle of the sensor's ack (or with a short leading high
+	// period) - the symbol boundaries can't be trusted to line up with the
+	// protocol. Locate the ack (~80us low + ~80us high) by level/duration.
+	uint8_t pLevel[2 * 64];
+	uint16_t pDur[2 * 64];
+	int np = 0;
+	for (size_t i = 0; i < ev.num_symbols && np < 2 * 64 - 1; i++) {
+		const rmt_symbol_word_t *s = &ev.received_symbols[i];
+		if (!s->duration0) break;
+		pLevel[np] = s->level0; pDur[np++] = s->duration0;
+		if (!s->duration1) break;
+		pLevel[np] = s->level1; pDur[np++] = s->duration1;
+	}
+
+	// The capture often misses the ack entirely and starts right at the
+	// first data bit (low ~54us / high 26|70us). Data lows never exceed
+	// ~60us, so an ack is a low AND high phase both >= 68us; if none is
+	// found, assume the data starts with the first pulse.
+	int start = -1;
+	for (int i = 0; i + 1 < np && i < 4; i++) {
+		if (!pLevel[i] && pDur[i] >= 68 && pDur[i] <= 110
+			&& pLevel[i + 1] && pDur[i + 1] >= 68 && pDur[i + 1] <= 110) {
+			start = i + 2;
+			break;
+		}
+	}
+	if (start < 0 && np > 0 && !pLevel[0])
+		start = 0;
+	if (start < 0 || np - start < 2 * DHT_NUM_BITS) {
+		ESP_LOGW(TAG, "bad frame: %d symbols, %d pulses, ack at %d",
+			(int)ev.num_symbols, np, start);
+		for (int i = 0; i < np && i < 8; i++)
+			ESP_LOGW(TAG, "  pulse %d: level %d, %d us", i, pLevel[i], pDur[i]);
 		return DHT_TIMEOUT_ERROR;
 	}
 
 	uint8_t dhtData[MAXdhtData] = {0};
 	for (int i = 0; i < DHT_NUM_BITS; i++) {
-		const rmt_symbol_word_t *s = &ev.received_symbols[i + 1];
-		if (s->duration0 < 30 || s->duration0 > 75) {
+		int lo = start + 2 * i;			// ~50us low
+		int hi = lo + 1;			// 26-28 us => 0, 70 us => 1
+		// the last high phase may be cut short by the idle timeout
+		uint16_t hiDur = hi < np ? pDur[hi] : 0;
+		if (pLevel[lo] || pDur[lo] < 30 || pDur[lo] > 75) {
 			ESP_LOGW(TAG, "bit %d bad low phase: %d us (high %d us)",
-				i, s->duration0, s->duration1);
+				i, pDur[lo], hiDur);
 			return DHT_TIMEOUT_ERROR;
 		}
-		if (s->duration1 > 48)			// 26-28 us => 0, 70 us => 1
+		if (hiDur > 48)
 			dhtData[i / 8] |= 1 << (7 - (i % 8));
 	}
 
@@ -240,8 +274,17 @@ int readDHT()
 
 	// == checksum is the sum of Data 8 bits masked out 0xFF ==============
 
-	if (dhtData[4] != ((dhtData[0] + dhtData[1] + dhtData[2] + dhtData[3]) & 0xFF))
+	if (dhtData[4] != ((dhtData[0] + dhtData[1] + dhtData[2] + dhtData[3]) & 0xFF)) {
+		ESP_LOGW(TAG, "checksum: %02x %02x %02x %02x sum %02x, ack at %d, %d pulses",
+			dhtData[0], dhtData[1], dhtData[2], dhtData[3], dhtData[4], start, np);
+		char buf[12 * DHT_NUM_BITS + 1];
+		int n = 0;
+		for (int i = 0; i < DHT_NUM_BITS; i++)
+			n += snprintf(buf + n, sizeof(buf) - n, "%d/%d ",
+				pDur[start + 2 * i], pDur[start + 2 * i + 1]);
+		ESP_LOGW(TAG, "  low/high us: %s", buf);
 		return DHT_CHECKSUM_ERROR;
+	}
 
 	// only publish values of a valid frame
 	humidity = ((dhtData[0] << 8) | dhtData[1]) / 10.0f;
