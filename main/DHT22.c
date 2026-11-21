@@ -21,6 +21,7 @@
 #define ets_delay_us esp_rom_delay_us
 
 #include <stdio.h>
+#include <stdarg.h>
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -47,6 +48,18 @@ void setDHTgpio( int gpio )
 }
 
 // == get temp & hum =============================================
+
+static dht_diag_t diag;
+static void diagFail(const char *err, const char *fmt, ...)
+{
+	diag.fail++;
+	diag.lastErr = err;
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(diag.detail, sizeof(diag.detail), fmt, ap);
+	va_end(ap);
+}
+const dht_diag_t *getDHTDiag() { return &diag; }
 
 float getHumidity() { return humidity; }
 float getTemperature() { return temperature; }
@@ -183,13 +196,17 @@ fail:
 
 int readDHT()
 {
-	if (dhtRxInit() != ESP_OK)
+	if (dhtRxInit() != ESP_OK) {
+		diagFail("rmt_init", "");
 		return DHT_TIMEOUT_ERROR;
+	}
 
 	xQueueReset(rxQueue);
 
 	// == start signal: >= 1 ms low, scheduler friendly ==========
 
+	// line level before the start pulse: 0 = stuck low (short / other driver)
+	diag.idleLevel = gpio_get_level( DHTgpio );
 	gpio_set_level( DHTgpio, 0 );
 	vTaskDelay( pdMS_TO_TICKS(3) );
 	gpio_set_level( DHTgpio, 1 );		// release, sensor answers after 20-200 us
@@ -200,6 +217,7 @@ int readDHT()
 	};
 	if (rmt_receive(rxChan, rxSymbols, sizeof(rxSymbols), &rc) != ESP_OK) {
 		ESP_LOGW(TAG, "rmt_receive failed");
+		diagFail("rmt_receive", "");
 		return DHT_TIMEOUT_ERROR;
 	}
 
@@ -209,6 +227,7 @@ int readDHT()
 		rmt_disable(rxChan);
 		rmt_enable(rxChan);
 		ESP_LOGW(TAG, "no response from sensor");
+		diagFail("no_response", "idle=%d", diag.idleLevel);
 		return DHT_TIMEOUT_ERROR;
 	}
 
@@ -247,6 +266,15 @@ int readDHT()
 			(int)ev.num_symbols, np, start);
 		for (int i = 0; i < np && i < 8; i++)
 			ESP_LOGW(TAG, "  pulse %d: level %d, %d us", i, pLevel[i], pDur[i]);
+		{
+			int n = snprintf(diag.detail, sizeof(diag.detail), "sym=%d np=%d ack=%d:",
+				(int)ev.num_symbols, np, start);
+			for (int i = 0; i < np && i < 6 && n < (int)sizeof(diag.detail); i++)
+				n += snprintf(diag.detail + n, sizeof(diag.detail) - n, " %d/%d",
+					pLevel[i], pDur[i]);
+			diag.fail++;
+			diag.lastErr = "bad_frame";
+		}
 		return DHT_TIMEOUT_ERROR;
 	}
 
@@ -259,6 +287,8 @@ int readDHT()
 		if (pLevel[lo] || pDur[lo] < 30 || pDur[lo] > 75) {
 			ESP_LOGW(TAG, "bit %d bad low phase: %d us (high %d us)",
 				i, pDur[lo], hiDur);
+			diagFail("bad_low", "bit=%d low=%d/%d high=%d ack=%d np=%d",
+				i, pLevel[lo], pDur[lo], hiDur, start, np);
 			return DHT_TIMEOUT_ERROR;
 		}
 		if (hiDur > 48)
@@ -269,12 +299,15 @@ int readDHT()
 
 	if (!(dhtData[0] | dhtData[1] | dhtData[2] | dhtData[3] | dhtData[4])) {
 		ESP_LOGW(TAG, "all-zero frame");
+		diagFail("all_zero", "np=%d", np);
 		return DHT_CHECKSUM_ERROR;
 	}
 
 	// == checksum is the sum of Data 8 bits masked out 0xFF ==============
 
 	if (dhtData[4] != ((dhtData[0] + dhtData[1] + dhtData[2] + dhtData[3]) & 0xFF)) {
+		diagFail("checksum", "%02x %02x %02x %02x sum %02x ack=%d np=%d",
+			dhtData[0], dhtData[1], dhtData[2], dhtData[3], dhtData[4], start, np);
 		ESP_LOGW(TAG, "checksum: %02x %02x %02x %02x sum %02x, ack at %d, %d pulses",
 			dhtData[0], dhtData[1], dhtData[2], dhtData[3], dhtData[4], start, np);
 		char buf[12 * DHT_NUM_BITS + 1];
@@ -285,6 +318,10 @@ int readDHT()
 		ESP_LOGW(TAG, "  low/high us: %s", buf);
 		return DHT_CHECKSUM_ERROR;
 	}
+
+	diag.ok++;
+	diag.lastOkTick = xTaskGetTickCount();
+	diag.okSeen = true;
 
 	// only publish values of a valid frame
 	humidity = ((dhtData[0] << 8) | dhtData[1]) / 10.0f;
