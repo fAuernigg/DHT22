@@ -251,6 +251,18 @@ int readDHT()
 	// first data bit (low ~54us / high 26|70us). Data lows never exceed
 	// ~60us, so an ack is a low AND high phase both >= 68us; if none is
 	// found, assume the data starts with the first pulse.
+	// The capture may also begin with the HIGH phase of data bit 0 (its low
+	// phase was missed): 79-80 pulses starting with level 1, 26|70 us. Prepend
+	// a nominal low phase so the frame decodes like a regular one.
+	if (np >= 2 * DHT_NUM_BITS - 1 && np < 2 * 64 - 1 && pLevel[0]
+		&& pDur[0] <= 80) {
+		memmove(pLevel + 1, pLevel, np);
+		memmove(pDur + 1, pDur, np * sizeof(pDur[0]));
+		pLevel[0] = 0;
+		pDur[0] = 54;
+		np++;
+	}
+
 	int start = -1;
 	for (int i = 0; i + 1 < np && i < 4; i++) {
 		if (!pLevel[i] && pDur[i] >= 68 && pDur[i] <= 110
